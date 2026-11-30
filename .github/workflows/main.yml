@@ -138,3 +138,53 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: igorizvolsky/taski_gateway:latest
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs:
+      - build_and_push_to_docker_hub
+      - build_frontend_and_push_to_docker_hub
+      - build_gateway_and_push_to_docker_hub
+    env:
+      SSH_HOST_FINGERPRINT: SHA256:2f7jRDaYYeMv7hXk6kRAYCMjhG3Ygxwe/wPAwbEBCbg
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v3
+      - name: Copy production Compose file
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USER }}
+          key: ${{ secrets.SSH_KEY }}
+          fingerprint: ${{ env.SSH_HOST_FINGERPRINT }}
+          source: docker-compose.production.yml
+          target: taski
+          overwrite: true
+      - name: Deploy Taski over SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USER }}
+          key: ${{ secrets.SSH_KEY }}
+          fingerprint: ${{ env.SSH_HOST_FINGERPRINT }}
+          script: |
+            set -eu
+            cd "$HOME/taski"
+            compose() {
+              sudo -n docker compose -f docker-compose.production.yml "$@"
+            }
+
+            compose pull
+            compose down
+            compose up -d --pull never
+            for attempt in $(seq 1 30); do
+              if compose exec -T db pg_isready -h 127.0.0.1 -q; then
+                break
+              fi
+              sleep 1
+            done
+            compose exec -T db pg_isready -h 127.0.0.1
+            compose exec -T backend python manage.py migrate --noinput
+            compose exec -T backend python manage.py collectstatic --noinput
+            compose exec -T backend mkdir -p /backend_static/static/
+            compose exec -T backend cp -r /app/collected_static/. /backend_static/static/
